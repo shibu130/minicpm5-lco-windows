@@ -10,6 +10,7 @@ Build a native Windows 11 llama.cpp-omni runtime for `openbmb/MiniCPM5-15B-A2.5B
 
 - End goal is an LM Studio-like native Windows local-model desktop app, not a one-model CLI. It should allow importing/selecting other compatible local models, interactive chat, model/inference settings, and a local OpenAI-compatible API with tool-call handling for agent clients.
 - General app/API behavior should use llama.cpp's normal model support. LES memory-saver, trained predictor, and fastest/mmap controls are model-specific features shown only when GGUF metadata declares a compatible LCO/LES layout. MiniCPM5-15B-A2.5B Q3_gud-LCO remains the required first-class acceptance model.
+- Settings parity target: adjustable context length, temperature/top-p and other supported sampling options, generation limit, CPU threads, batch/ubatch, GPU layers/backend, mmap mode, plus LES bank/cache/predictor settings for compatible LCO files. The UI should validate controls against the selected model/backend and explain unsupported combinations.
 - CUDA/CPU hybrid LES is a separate acceptance requirement for the RTX 3050; ordinary CUDA layer offload does not count. UI, API/tool dispatch, general GGUF selection, and LES-specific controls must all be validated on Windows before calling the goal complete.
 
 ## Current state

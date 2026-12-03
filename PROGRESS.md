@@ -140,3 +140,15 @@ The upstream Omni checkout includes an embedded Web UI served by `llama-server`;
 - Comni's GGUF screen lists installed GGUFs and can request a model switch. It does not upload files or expose context/GPU/LES startup controls.
 - Rebuilt `llama-server-lco` natively with MinGW. With the exact target GGUF, bank 256/window 64/predictor depth 16, fresh health, model-list, OpenAI model-list, same-model reload, and follow-up chat checks passed.
 - Only the target GGUF is present in the model directory; distinct-model switching, full Comni browser/gateway flow, Continue tool calls, CUDA/hybrid LES, full measurements, and portable UI/server packaging remain pending. No GPU support is claimed by this CPU build.
+
+## CUDA/LES compatibility audit (2026-12-04)
+
+- Source inspection confirms the Windows LES reader uses `_open/_close` for packed expert-file reads, and the loader rejects slot tensors unless their backend buffer is host-addressable. The current backend registration provides alloc-only slot buffers for Metal and CPU, but not CUDA. Therefore enabling CUDA layer offload alone cannot satisfy CUDA/CPU hybrid LES; CUDA-resident expert slots fail the LES host-write requirement.
+- A real hybrid path requires an explicit CUDA-compatible host-visible/pinned slot allocation or a staged transfer design that preserves LES's bounded expert bank and inference correctness. This remains unimplemented and must be tested with the actual GGUF.
+- Toolchain audit: driver library is installed (nvcuda.dll file version 32.0.15.9227), but CUDA Toolkit/nvcc and MSVC `cl.exe` are absent. Native MinGW CPU builds do not provide the supported Windows NVCC host compiler. CUDA runtime build and VRAM measurement remain pending.
+
+## CUDA/LES compatibility audit (2026-12-04)
+
+- Windows LES file I/O is implemented with `_open/_close`, but LES slot loading explicitly requires host-addressable buffer memory. The inspected backend exposes alloc-only slot buffers for CPU and Metal, not CUDA; enabling ordinary CUDA layer offload therefore does not produce the required hybrid LES mode.
+- A true hybrid needs a CUDA-compatible host-visible/pinned expert-slot buffer or explicit staging/transfer design, with bounded bank and exact-model correctness/performance tests. It is not implemented yet.
+- The machine has an NVIDIA driver library (`nvcuda.dll` 32.0.15.9227) but no CUDA Toolkit/nvcc or MSVC `cl.exe`; the existing successful native build is MinGW CPU-only. CUDA runtime compilation and VRAM tests remain pending.

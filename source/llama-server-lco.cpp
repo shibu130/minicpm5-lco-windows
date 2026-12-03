@@ -77,7 +77,10 @@ int main(int argc, char ** argv) {
     std::string host = "127.0.0.1";
     int port = 8080, n_ctx = 2048, n_batch = 512, n_threads = 6, n_gpu_layers = 0;
     int slot_bank = 0, moe_window = 0, lookahead_depth = 16, max_tokens_default = 256;
-    float temperature_default = 0.8f, top_p_default = 0.95f;
+    int top_k_default = 40, repeat_last_n_default = 64;
+    float temperature_default = 0.8f, top_p_default = 0.95f, min_p_default = 0.0f;
+    float repeat_penalty_default = 1.0f, frequency_penalty_default = 0.0f, presence_penalty_default = 0.0f;
+    uint32_t seed_default = LLAMA_DEFAULT_SEED;
     bool predictor = false, use_mmap = true;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -95,15 +98,22 @@ int main(int argc, char ** argv) {
         else if (a == "--moe-predictor") predictor = true;
         else if (a == "--temperature") temperature_default = std::stof(value());
         else if (a == "--top-p") top_p_default = std::stof(value());
+        else if (a == "--top-k") top_k_default = std::stoi(value());
+        else if (a == "--min-p") min_p_default = std::stof(value());
+        else if (a == "--repeat-penalty") repeat_penalty_default = std::stof(value());
+        else if (a == "--repeat-last-n") repeat_last_n_default = std::stoi(value());
+        else if (a == "--frequency-penalty") frequency_penalty_default = std::stof(value());
+        else if (a == "--presence-penalty") presence_penalty_default = std::stof(value());
+        else if (a == "--seed") seed_default = (uint32_t) std::stoul(value());
         else if (a == "--max-tokens") max_tokens_default = std::stoi(value());
         else if (a == "--no-mmap") use_mmap = false;
         else if (a == "-h" || a == "--help") {
-            std::printf("Usage: llama-server-lco -m model.gguf [--host 127.0.0.1] [--port 8080] [-c 2048] [-b 512] [-t 6] [-ngl 0] [--no-mmap] [--temperature 0.8] [--top-p 0.95] [--max-tokens 256] [--moe-slot-bank N] [--moe-decode-window N] [--moe-predictor --moe-lookahead-depth 16]\n");
+            std::printf("Usage: llama-server-lco -m model.gguf [--host 127.0.0.1] [--port 8080] [-c 2048] [-b 512] [-t 6] [-ngl 0] [--no-mmap] [--temperature 0.8] [--top-k 40] [--top-p 0.95] [--min-p 0] [--repeat-penalty 1] [--repeat-last-n 64] [--frequency-penalty 0] [--presence-penalty 0] [--seed N] [--max-tokens 256] [--moe-slot-bank N] [--moe-decode-window N] [--moe-predictor --moe-lookahead-depth 16]\n");
             return 0;
         } else { std::fprintf(stderr, "Unknown option: %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty()) { std::fprintf(stderr, "A model is required (-m model.gguf).\n"); return 2; }
-    if (n_ctx <= 0 || n_batch <= 0 || n_threads <= 0 || slot_bank < 0 || moe_window < 0 || lookahead_depth < 0 || lookahead_depth > 16 || max_tokens_default <= 0) {
+    if (n_ctx <= 0 || n_batch <= 0 || n_threads <= 0 || slot_bank < 0 || moe_window < 0 || lookahead_depth < 0 || lookahead_depth > 16 || max_tokens_default <= 0 || repeat_last_n_default < -1) {
         std::fprintf(stderr, "Invalid context, batch, thread, LES bank/window, or lookahead setting.\n"); return 2;
     }
 
@@ -180,11 +190,29 @@ int main(int argc, char ** argv) {
                 llama_sampler_chain_add(sampler, llama_sampler_init_grammar(vocab, chat.grammar.c_str(), "root"));
             }
             const float temp = body.value("temperature", temperature_default);
+            const int top_k = body.value("top_k", top_k_default);
+            const float top_p = body.value("top_p", top_p_default);
+            const float min_p = body.value("min_p", min_p_default);
+            const float repeat_penalty = body.value("repeat_penalty", repeat_penalty_default);
+            const int repeat_last_n = body.value("repeat_last_n", repeat_last_n_default);
+            const float frequency_penalty = body.value("frequency_penalty", frequency_penalty_default);
+            const float presence_penalty = body.value("presence_penalty", presence_penalty_default);
+            const uint32_t seed = body.value("seed", seed_default);
+            if (temp < 0 || top_k < 0 || top_p < 0 || top_p > 1 || min_p < 0 || min_p > 1 || repeat_penalty <= 0 || repeat_last_n < -1) {
+                llama_sampler_free(sampler);
+                reply_error(res, 400, "Invalid sampling parameter range");
+                return;
+            }
+            if (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f) {
+                llama_sampler_chain_add(sampler, llama_sampler_init_penalties(repeat_last_n, repeat_penalty, frequency_penalty, presence_penalty));
+            }
             if (temp <= 0.0f) llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
             else {
-                llama_sampler_chain_add(sampler, llama_sampler_init_top_p(body.value("top_p", top_p_default), 1));
+                if (top_k > 0) llama_sampler_chain_add(sampler, llama_sampler_init_top_k(top_k));
+                llama_sampler_chain_add(sampler, llama_sampler_init_top_p(top_p, 1));
+                if (min_p > 0.0f) llama_sampler_chain_add(sampler, llama_sampler_init_min_p(min_p, 1));
                 llama_sampler_chain_add(sampler, llama_sampler_init_temp(temp));
-                llama_sampler_chain_add(sampler, llama_sampler_init_dist(body.value("seed", LLAMA_DEFAULT_SEED)));
+                llama_sampler_chain_add(sampler, llama_sampler_init_dist(seed));
             }
             const int limit = std::clamp(body.value("max_tokens", max_tokens_default), 1, std::max(1, n_ctx - n_prompt));
             std::string output;

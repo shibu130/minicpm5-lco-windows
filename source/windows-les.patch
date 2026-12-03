@@ -1,0 +1,94 @@
+﻿diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 27b22c5..399cb2f 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -430,6 +430,8 @@ extern "C" {
+     // CPU buffer types are always available
+     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
+     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
++    // CPU-owned memory kept distinct from the default type to exclude it from mmap wrapping.
++    GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void);
+ 
+ #ifdef  __cplusplus
+ }
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index f64671f..24fea72 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2361,6 +2361,28 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
+     return &ggml_backend_cpu_buffer_type;
+ }
+ 
++static const char * ggml_backend_cpu_alloc_only_get_name(ggml_backend_buffer_type_t buft) {
++    GGML_UNUSED(buft);
++    return "CPU_AllocOnly";
++}
++
++ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void) {
++    static struct ggml_backend_buffer_type type = {
++        /* .iface = */ {
++            /* .get_name            = */ ggml_backend_cpu_alloc_only_get_name,
++            /* .alloc_buffer        = */ ggml_backend_cpu_buffer_type_alloc_buffer,
++            /* .get_alignment       = */ ggml_backend_cpu_buffer_type_get_alignment,
++            /* .get_max_size        = */ NULL,
++            /* .get_alloc_size      = */ NULL,
++            /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
++            /* .is_host_addressable = */ NULL,
++        },
++        /* .device  = */ NULL,
++        /* .context = */ NULL,
++    };
++    return &type;
++}
++
+ static const char * ggml_backend_cpu_buffer_from_ptr_type_get_name(ggml_backend_buffer_type_t buft) {
+     return "CPU_Mapped";
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 111718e..fb60801 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1422,6 +1422,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     if (cpu_dev == nullptr) {
+         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+     }
++    // CPU expert slots need separately allocated, writable storage when mmap is enabled.
++    pimpl->alloc_only_buft.emplace(cpu_dev, ggml_backend_cpu_buffer_type_alloc_only());
+ 
+     // calculate the split points
+     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
+@@ -1837,6 +1839,9 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
+     ggml_backend_dev_t dev = tn.bid == -1
+         ? nullptr
+         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
++    if (!dev && tn.bid != -1) {
++        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    }
+ 
+     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
+     static const bool disabled = [] {
+@@ -1867,6 +1872,9 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
+     ggml_backend_dev_t dev = tn.bid == -1
+         ? nullptr
+         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
++    if (!dev && tn.bid != -1) {
++        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    }
+ 
+     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
+     if (it == pimpl->alloc_only_buft.end()) {
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 61b79ae..808e316 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -29,6 +29,10 @@
+ #ifdef _WIN32
+ #include <fcntl.h>
+ #include <io.h>
++struct iovec {
++    void * iov_base;
++    size_t iov_len;
++};
+ #else
+ #include <fcntl.h>
+ #include <sys/uio.h>

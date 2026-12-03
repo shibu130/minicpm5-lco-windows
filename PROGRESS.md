@@ -117,3 +117,8 @@ The upstream Omni checkout includes an embedded Web UI served by `llama-server`;
 - Verified `--help`, exact-model `/health`, and an exact-model `/v1/chat/completions` request using the added sampler overrides. The request returned a valid OpenAI response at a 24-token cap; wall time was 16.05 s including prefill and is not a throughput benchmark. LES predictor activity was nonzero (`pfread`/`pfpub`, `usedpf`) with release settings bank 256/window 64/depth 16.
 - A bank-16 attempt logged that the bank was too small and disabled prefetch; do not use that configuration to claim predictor support. The test build remains CPU-only. The downloadable ZIP has not been updated.
 - Still pending: complete llama.cpp sampler/settings coverage, stop sequence support, incremental SSE, dynamic model handling, Comni UI integration, Continue client test, CUDA/CPU hybrid, and a portable API/UI package.
+## OpenAI stop-sequence handling checkpoint (2026-12-04)
+
+- Added `stop` support for one string or an array of strings, excludes the matched sequence from content, reports `finish_reason="stop"`, and rejects invalid JSON types with HTTP 400.
+- Rebuilt with native MinGW. Exact-model deterministic test verified both string and array forms (`We need` matched after two generated tokens); response content ended before the stop string. Numeric `stop` produced HTTP 400.
+- A newline stop probe did not match the raw generated output; the explicit stop phrase tests do demonstrate the feature. SSE is still buffered until generation completes.

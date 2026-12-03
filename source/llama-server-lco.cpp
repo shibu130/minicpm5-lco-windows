@@ -215,6 +215,28 @@ int main(int argc, char ** argv) {
                 llama_sampler_chain_add(sampler, llama_sampler_init_dist(seed));
             }
             const int limit = std::clamp(body.value("max_tokens", max_tokens_default), 1, std::max(1, n_ctx - n_prompt));
+            std::vector<std::string> stop_sequences;
+            if (body.contains("stop")) {
+                const auto & stop = body["stop"];
+                if (stop.is_string()) {
+                    stop_sequences.push_back(stop.get<std::string>());
+                } else if (stop.is_array()) {
+                    for (const auto & item : stop) {
+                        if (!item.is_string()) {
+                            llama_sampler_free(sampler);
+                            reply_error(res, 400, "stop must be a string or an array of strings");
+                            return;
+                        }
+                        stop_sequences.push_back(item.get<std::string>());
+                    }
+                } else {
+                    llama_sampler_free(sampler);
+                    reply_error(res, 400, "stop must be a string or an array of strings");
+                    return;
+                }
+                stop_sequences.erase(std::remove_if(stop_sequences.begin(), stop_sequences.end(),
+                    [](const std::string & s) { return s.empty(); }), stop_sequences.end());
+            }
             std::string output;
             int generated = 0;
             const char * finish_reason = "length";
@@ -223,6 +245,18 @@ int main(int argc, char ** argv) {
                 if (llama_vocab_is_eog(vocab, tok)) { finish_reason = "stop"; break; }
                 ++generated;
                 output += token_piece(vocab, tok);
+                size_t stop_at = std::string::npos;
+                for (const auto & sequence : stop_sequences) {
+                    const size_t pos = output.find(sequence);
+                    if (pos != std::string::npos && (stop_at == std::string::npos || pos < stop_at)) {
+                        stop_at = pos;
+                    }
+                }
+                if (stop_at != std::string::npos) {
+                    output.resize(stop_at);
+                    finish_reason = "stop";
+                    break;
+                }
                 batch = llama_batch_get_one(&tok, 1);
                 if (llama_decode(ctx.get(), batch) != 0) break;
             }

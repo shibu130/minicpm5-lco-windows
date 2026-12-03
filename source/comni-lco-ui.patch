@@ -120,10 +120,10 @@ index 3a3ea62..589d1ae 100644
                  type="button"
 diff --git a/frontend/mobile/src/LcoChatScreen.tsx b/frontend/mobile/src/LcoChatScreen.tsx
 new file mode 100644
-index 0000000..240991a
+index 0000000..2fa6fd2
 --- /dev/null
 +++ b/frontend/mobile/src/LcoChatScreen.tsx
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,275 @@
 +import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 +
 +type OaiModel = { id: string }
@@ -168,6 +168,9 @@ index 0000000..240991a
 +  const [endpoint, setEndpoint] = useState(() => readStored('comni:lco:endpoint', 'http://127.0.0.1:8080/v1'))
 +  const [models, setModels] = useState<OaiModel[]>([])
 +  const [model, setModel] = useState('')
++  const [loadedModel, setLoadedModel] = useState('')
++  const [modelsDir, setModelsDir] = useState('')
++  const [modelLoadBusy, setModelLoadBusy] = useState(false)
 +  const [messages, setMessages] = useState<ChatMessage[]>([])
 +  const [draft, setDraft] = useState('')
 +  const [settings, setSettings] = useState<SamplerSettings>(() => {
@@ -190,12 +193,20 @@ index 0000000..240991a
 +    setError('')
 +    setStatus('Connecting…')
 +    try {
-+      const response = await fetch(`${apiBase}/models`)
-+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-+      const data = await response.json() as { data?: OaiModel[] }
++      const [modelsResponse, loadedResponse] = await Promise.all([
++        fetch(`${apiBase}/admin/models`),
++        fetch(`${apiBase}/models`),
++      ])
++      if (!modelsResponse.ok) throw new Error(`Model list HTTP ${modelsResponse.status}`)
++      if (!loadedResponse.ok) throw new Error(`Loaded model HTTP ${loadedResponse.status}`)
++      const data = await modelsResponse.json() as { data?: OaiModel[]; models_dir?: string }
++      const loadedData = await loadedResponse.json() as { data?: OaiModel[] }
 +      const found = Array.isArray(data.data) ? data.data : []
++      const active = loadedData.data?.[0]?.id || ''
 +      setModels(found)
-+      setModel((current) => found.some((entry) => entry.id === current) ? current : (found[0]?.id || ''))
++      setLoadedModel(active)
++      setModelsDir(data.models_dir || '')
++      setModel((current) => found.some((entry) => entry.id === current) ? current : active || found[0]?.id || '')
 +      setStatus(found.length ? `Connected · ${found.length} model${found.length === 1 ? '' : 's'}` : 'Connected · no loaded model')
 +      try { localStorage.setItem('comni:lco:endpoint', apiBase) } catch { /* storage is optional */ }
 +    } catch (cause) {
@@ -221,6 +232,30 @@ index 0000000..240991a
 +    setSettings((current) => ({ ...current, [key]: value }))
 +  }
 +
++  async function loadSelectedModel() {
++    if (!model || model === loadedModel || modelLoadBusy || busy) return
++    setModelLoadBusy(true)
++    setStatus('Loading model…')
++    setError('')
++    try {
++      const response = await fetch(`${apiBase}/admin/model`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ model }),
++      })
++      if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`)
++      setLoadedModel(model)
++      setStatus(`Loaded · ${model}`)
++      await refreshModels()
++    } catch (cause) {
++      setError(cause instanceof Error ? cause.message : String(cause))
++      setStatus('Model load failed')
++      await refreshModels()
++    } finally {
++      setModelLoadBusy(false)
++    }
++  }
++
 +  async function submit(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault()
 +    const prompt = draft.trim()
@@ -235,7 +270,7 @@ index 0000000..240991a
 +    try {
 +      const stop = settings.stop.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
 +      const payload = {
-+        model,
++        model: loadedModel,
 +        messages: nextMessages.slice(0, -1),
 +        temperature: settings.temperature,
 +        top_k: settings.top_k,
@@ -322,7 +357,8 @@ index 0000000..240991a
 +                  {models.length ? models.map((entry) => <option key={entry.id} value={entry.id}>{entry.id}</option>) : <option value="">No model reported</option>}
 +                </select>
 +              </label>
-+              <button type="button" className="lco-secondary" onClick={() => void refreshModels()}>Refresh</button>
++              <button type="button" className="lco-secondary" onClick={() => void loadSelectedModel()} disabled={!model || model === loadedModel || modelLoadBusy}>{modelLoadBusy ? 'Loading…' : 'Load'}</button>
++              <button type="button" className="lco-secondary" onClick={() => void refreshModels()} disabled={modelLoadBusy}>Refresh</button>
 +            </div>
 +            <div className="lco-settings-grid">
 +              <label className="lco-field">Temperature<input type="number" min="0" max="2" step="0.05" value={settings.temperature} onChange={(event) => updateSetting('temperature', Number(event.target.value))} /></label>
@@ -337,7 +373,7 @@ index 0000000..240991a
 +              <label className="lco-field">Seed (-1 = random)<input type="number" step="1" value={settings.seed} onChange={(event) => updateSetting('seed', Number(event.target.value))} /></label>
 +              <label className="lco-field lco-field-wide">Stop sequences (one per line)<textarea rows={2} value={settings.stop} onChange={(event) => updateSetting('stop', event.target.value)} /></label>
 +            </div>
-+            <p className="lco-settings-note">Context length, CPU/GPU layers, mmap, and LES memory-saver settings are set when the server starts. Model switching and those runtime controls are not exposed by this server build yet.</p>
++            <p className="lco-settings-note">Place GGUF files directly in <code>{modelsDir || 'the server model directory'}</code>, then refresh. Context length, CPU/GPU layers, mmap, and LES settings still come from the server startup command.</p>
 +          </aside>
 +        ) : null}
 +
@@ -353,8 +389,8 @@ index 0000000..240991a
 +          </div>
 +          {error ? <div className="lco-error" role="alert">{error}</div> : null}
 +          <form className="lco-composer" onSubmit={submit}>
-+            <textarea value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Message the loaded model…" rows={2} disabled={busy || !model} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} />
-+            <button type="submit" disabled={busy || !model || !draft.trim()}>{busy ? 'Generating…' : 'Send'}</button>
++            <textarea value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Message the loaded model…" rows={2} disabled={busy || !loadedModel || model !== loadedModel || modelLoadBusy} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} />
++            <button type="submit" disabled={busy || !loadedModel || model !== loadedModel || modelLoadBusy || !draft.trim()}>{busy ? 'Generating…' : 'Send'}</button>
 +            {busy ? <button type="button" className="lco-cancel" onClick={() => abortRef.current?.abort()}>Stop</button> : null}
 +          </form>
 +          <p className="lco-runtime-note">Comni’s existing MiniCPM-o screens are unchanged. This view uses a separate text-model endpoint.</p>

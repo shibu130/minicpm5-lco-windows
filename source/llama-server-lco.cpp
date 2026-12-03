@@ -6,10 +6,12 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cctype>
 #include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,6 +32,10 @@ static bool is_local_ui_origin(const std::string & origin) {
     return host_origin("localhost") || host_origin("127.0.0.1") ||
            origin == "http://[::1]" || origin.rfind("http://[::1]:", 0) == 0 ||
            origin == "https://[::1]" || origin.rfind("https://[::1]:", 0) == 0;
+}
+
+static bool is_loopback_peer(const httplib::Request & req) {
+    return req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" || req.remote_addr == "::ffff:127.0.0.1";
 }
 
 static std::string token_piece(const llama_vocab * vocab, llama_token token) {
@@ -85,6 +91,7 @@ static json minicpm_tool_calls(const std::string & text) {
 
 int main(int argc, char ** argv) {
     std::string model_path;
+    std::string models_dir;
     std::string host = "127.0.0.1";
     int port = 8080, n_ctx = 2048, n_batch = 512, n_threads = 6, n_gpu_layers = 0;
     int slot_bank = 0, moe_window = 0, lookahead_depth = 16, max_tokens_default = 256;
@@ -97,6 +104,7 @@ int main(int argc, char ** argv) {
         std::string a = argv[i];
         auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "-m" || a == "--model") model_path = value();
+        else if (a == "--models-dir") models_dir = value();
         else if (a == "--host") host = value();
         else if (a == "--port") port = std::stoi(value());
         else if (a == "-c" || a == "--ctx-size") n_ctx = std::stoi(value());
@@ -119,11 +127,21 @@ int main(int argc, char ** argv) {
         else if (a == "--max-tokens") max_tokens_default = std::stoi(value());
         else if (a == "--no-mmap") use_mmap = false;
         else if (a == "-h" || a == "--help") {
-            std::printf("Usage: llama-server-lco -m model.gguf [--host 127.0.0.1] [--port 8080] [-c 2048] [-b 512] [-t 6] [-ngl 0] [--no-mmap] [--temperature 0.8] [--top-k 40] [--top-p 0.95] [--min-p 0] [--repeat-penalty 1] [--repeat-last-n 64] [--frequency-penalty 0] [--presence-penalty 0] [--seed N] [--max-tokens 256] [--moe-slot-bank N] [--moe-decode-window N] [--moe-predictor --moe-lookahead-depth 16]\n");
+            std::printf("Usage: llama-server-lco -m model.gguf [--models-dir DIR] [--host 127.0.0.1] [--port 8080] [-c 2048] [-b 512] [-t 6] [-ngl 0] [--no-mmap] [--temperature 0.8] [--top-k 40] [--top-p 0.95] [--min-p 0] [--repeat-penalty 1] [--repeat-last-n 64] [--frequency-penalty 0] [--presence-penalty 0] [--seed N] [--max-tokens 256] [--moe-slot-bank N] [--moe-decode-window N] [--moe-predictor --moe-lookahead-depth 16]\n");
             return 0;
         } else { std::fprintf(stderr, "Unknown option: %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty()) { std::fprintf(stderr, "A model is required (-m model.gguf).\n"); return 2; }
+    try {
+        const auto initial_model = std::filesystem::canonical(model_path);
+        model_path = initial_model.string();
+        models_dir = std::filesystem::canonical(models_dir.empty() ? initial_model.parent_path() : std::filesystem::path(models_dir)).string();
+        if (initial_model.parent_path() != std::filesystem::path(models_dir)) {
+            std::fprintf(stderr, "The startup model must be directly inside --models-dir.\n"); return 2;
+        }
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "Invalid model path or model directory: %s\n", e.what()); return 2;
+    }
     if (n_ctx <= 0 || n_batch <= 0 || n_threads <= 0 || slot_bank < 0 || moe_window < 0 || lookahead_depth < 0 || lookahead_depth > 16 || max_tokens_default <= 0 || repeat_last_n_default < -1) {
         std::fprintf(stderr, "Invalid context, batch, thread, LES bank/window, or lookahead setting.\n"); return 2;
     }
@@ -135,30 +153,51 @@ int main(int argc, char ** argv) {
         setenv(name, value.c_str(), 1);
 #endif
     };
-    if (moe_window > 0) set_runtime_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(moe_window));
-    if (predictor || lookahead_depth > 0) {
-        set_runtime_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1");
-        set_runtime_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(lookahead_depth));
-    }
-
     ggml_backend_load_all();
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = n_gpu_layers;
-    mp.moe_slot_bank = slot_bank;
-    mp.moe_expert_predictor = predictor;
-    mp.use_mmap = use_mmap;
-    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(model_path.c_str(), mp), llama_model_free);
-    if (!model) { std::fprintf(stderr, "Failed to load model.\n"); return 1; }
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = n_ctx;
-    cp.n_batch = n_batch;
-    cp.n_threads = n_threads;
-    cp.n_threads_batch = n_threads;
-    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cp), llama_free);
-    if (!ctx) { std::fprintf(stderr, "Failed to create context.\n"); return 1; }
-    if (lookahead_depth > 0) llama_set_moe_lookahead_prefetch_depth(ctx.get(), lookahead_depth);
-    const llama_vocab * vocab = llama_model_get_vocab(model.get());
-    auto templates = common_chat_templates_init(model.get(), "");
+    using model_ptr = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
+    using context_ptr = std::unique_ptr<llama_context, decltype(&llama_free)>;
+    model_ptr model(nullptr, llama_model_free);
+    context_ptr ctx(nullptr, llama_free);
+    const llama_vocab * vocab = nullptr;
+    common_chat_templates_ptr templates;
+    auto configure_runtime_env = [&]() {
+        set_runtime_env("LLAMA_MOE_DECODE_WINDOW", moe_window > 0 ? std::to_string(moe_window) : "0");
+        set_runtime_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", (predictor || lookahead_depth > 0) ? "1" : "0");
+        set_runtime_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(lookahead_depth));
+    };
+    auto load_runtime = [&](const std::string & path) -> bool {
+        configure_runtime_env();
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = n_gpu_layers;
+        mp.moe_slot_bank = slot_bank;
+        mp.moe_expert_predictor = predictor;
+        mp.use_mmap = use_mmap;
+        model_ptr next_model(llama_model_load_from_file(path.c_str(), mp), llama_model_free);
+        if (!next_model) return false;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = n_ctx;
+        cp.n_batch = n_batch;
+        cp.n_threads = n_threads;
+        cp.n_threads_batch = n_threads;
+        context_ptr next_ctx(llama_init_from_model(next_model.get(), cp), llama_free);
+        if (!next_ctx) return false;
+        if (lookahead_depth > 0) llama_set_moe_lookahead_prefetch_depth(next_ctx.get(), lookahead_depth);
+        auto next_templates = common_chat_templates_init(next_model.get(), "");
+        if (!next_templates) return false;
+        vocab = llama_model_get_vocab(next_model.get());
+        model = std::move(next_model);
+        ctx = std::move(next_ctx);
+        templates = std::move(next_templates);
+        model_path = path;
+        return true;
+    };
+    auto unload_runtime = [&]() {
+        templates.reset();
+        ctx.reset();
+        model.reset();
+        vocab = nullptr;
+    };
+    if (!load_runtime(model_path)) { std::fprintf(stderr, "Failed to load model or create its context.\n"); return 1; }
 
     httplib::Server server;
     std::mutex inference_mutex;
@@ -173,9 +212,72 @@ int main(int argc, char ** argv) {
     server.Options(".*", [](const httplib::Request &, httplib::Response & res) {
         res.status = 204;
     });
-    server.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    auto resolve_model_id = [&](const std::string & id, std::filesystem::path & resolved) {
+        try {
+            const std::filesystem::path requested(id);
+            std::string extension = requested.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+            if (id.empty() || requested.filename().string() != id || extension != ".gguf") return false;
+            const auto root = std::filesystem::canonical(models_dir);
+            const auto candidate = std::filesystem::canonical(root / requested);
+            if (!std::filesystem::is_regular_file(candidate) || candidate.parent_path() != root) return false;
+            resolved = candidate;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    server.Get("/health", [&](const httplib::Request &, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(inference_mutex);
+        if (!model || !ctx) { res.status = 503; res.set_content("{\"status\":\"unavailable\"}", "application/json"); return; }
+        res.set_content("{\"status\":\"ok\"}", "application/json");
+    });
     server.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
-        res.set_content(json{{"object", "list"}, {"data", json::array({json{{"id", model_path}, {"object", "model"}, {"owned_by", "local"}}})}}.dump(), "application/json");
+        std::lock_guard<std::mutex> lock(inference_mutex);
+        const std::string id = std::filesystem::path(model_path).filename().string();
+        res.set_content(json{{"object", "list"}, {"data", json::array({json{{"id", id}, {"object", "model"}, {"owned_by", "local"}, {"path", model_path}}})}}.dump(), "application/json");
+    });
+    server.Get("/admin/models", [&](const httplib::Request & req, httplib::Response & res) {
+        if (!is_loopback_peer(req)) { reply_error(res, 403, "Model management is restricted to loopback clients"); return; }
+        try {
+            std::lock_guard<std::mutex> lock(inference_mutex);
+            const std::string loaded_id = std::filesystem::path(model_path).filename().string();
+            json entries = json::array();
+            for (const auto & item : std::filesystem::directory_iterator(models_dir)) {
+                if (!item.is_regular_file()) continue;
+                std::string extension = item.path().extension().string();
+                std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (extension != ".gguf") continue;
+                const std::string id = item.path().filename().string();
+                entries.push_back({{"id", id}, {"object", "model"}, {"owned_by", "local"},
+                    {"bytes", item.file_size()}, {"loaded", id == loaded_id}});
+            }
+            std::sort(entries.begin(), entries.end(), [](const json & a, const json & b) { return a["id"].get<std::string>() < b["id"].get<std::string>(); });
+            res.set_content(json{{"data", entries}, {"loaded_model", loaded_id}, {"models_dir", models_dir}}.dump(), "application/json");
+        } catch (const std::exception & e) { reply_error(res, 500, e.what()); }
+    });
+    server.Post("/admin/model", [&](const httplib::Request & req, httplib::Response & res) {
+        if (!is_loopback_peer(req)) { reply_error(res, 403, "Model management is restricted to loopback clients"); return; }
+        try {
+            const json body = json::parse(req.body);
+            if (!body.contains("model") || !body["model"].is_string()) { reply_error(res, 400, "model must be a GGUF filename from /admin/models"); return; }
+            std::filesystem::path target;
+            if (!resolve_model_id(body["model"].get<std::string>(), target)) { reply_error(res, 404, "GGUF model was not found inside the configured models directory"); return; }
+            std::lock_guard<std::mutex> lock(inference_mutex);
+            const std::string previous_path = model_path;
+            const std::string next_path = target.string();
+            unload_runtime();
+            if (!load_runtime(next_path)) {
+                unload_runtime();
+                const bool restored = load_runtime(previous_path);
+                res.status = restored ? 500 : 503;
+                res.set_content(json{{"error", {{"message", restored ? "Could not load requested model; previous model restored" : "Could not load requested model or restore previous model"}, {"type", "server_error"}}}}.dump(), "application/json");
+                return;
+            }
+            const std::string loaded_id = std::filesystem::path(model_path).filename().string();
+            res.set_content(json{{"status", "loaded"}, {"model", loaded_id}, {"path", model_path},
+                {"context_length", n_ctx}}.dump(), "application/json");
+        } catch (const std::exception & e) { reply_error(res, 400, e.what()); }
     });
     server.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
         try {

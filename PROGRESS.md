@@ -133,3 +133,10 @@ The upstream Omni checkout includes an embedded Web UI served by `llama-server`;
 - The Comni TypeScript/Vite build and static publish succeeded. CORS preflight and model-list GET succeeded for Comni loopback origins; a public web origin was not allowed.
 - `source/comni-lco-ui.patch` targets Comni base commit `9af4308a93ca889ddf5c7c7bde1bcfbb6ff9b147`; `source/COMNI-UI.md` documents application/build/run. Full gateway/UI interaction was not run because the gateway was offline.
 - One loaded model only; import/switching, context/GPU/LES controls in the UI, tool-use UI, full Continue integration, hybrid GPU/CPU LES, and portable package remain unimplemented.
+
+## Model directory and reload verification (2026-12-04)
+
+- Added flat `.gguf` discovery at `GET /admin/models` and loopback-only `POST /admin/model` to the LCO server. Model identifiers are constrained to the configured models directory; failed reloads attempt to restore the prior model. `/v1/models` advertises the loaded filename.
+- Comni's GGUF screen lists installed GGUFs and can request a model switch. It does not upload files or expose context/GPU/LES startup controls.
+- Rebuilt `llama-server-lco` natively with MinGW. With the exact target GGUF, bank 256/window 64/predictor depth 16, fresh health, model-list, OpenAI model-list, same-model reload, and follow-up chat checks passed.
+- Only the target GGUF is present in the model directory; distinct-model switching, full Comni browser/gateway flow, Continue tool calls, CUDA/hybrid LES, full measurements, and portable UI/server packaging remain pending. No GPU support is claimed by this CPU build.

@@ -1,0 +1,236 @@
+#include "llama.h"
+#include "common.h"
+#include "chat.h"
+#include "httplib.h"
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <algorithm>
+#include <ctime>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
+using json = nlohmann::ordered_json;
+
+static void reply_error(httplib::Response & res, int status, const std::string & message) {
+    res.status = status;
+    res.set_content(json{{"error", {{"message", message}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+}
+
+static std::string token_piece(const llama_vocab * vocab, llama_token token) {
+    char buf[1024];
+    int n = llama_token_to_piece(vocab, token, buf, sizeof(buf), 0, true);
+    return n > 0 ? std::string(buf, n) : std::string();
+}
+
+static std::string xml_unescape(std::string value) {
+    const std::pair<const char *, const char *> entities[] = {
+        {"&quot;", "\""}, {"&apos;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&amp;", "&"},
+    };
+    for (const auto & entity : entities) {
+        size_t pos = 0;
+        while ((pos = value.find(entity.first, pos)) != std::string::npos) {
+            value.replace(pos, std::strlen(entity.first), entity.second);
+            pos += std::strlen(entity.second);
+        }
+    }
+    return value;
+}
+
+static json minicpm_tool_calls(const std::string & text) {
+    json calls = json::array();
+    size_t cursor = 0;
+    while ((cursor = text.find("<function name=\"", cursor)) != std::string::npos) {
+        const size_t name_start = cursor + std::strlen("<function name=\"");
+        const size_t name_end = text.find("\">", name_start);
+        if (name_end == std::string::npos) break;
+        const std::string name = text.substr(name_start, name_end - name_start);
+        const size_t body_end = text.find("</function>", name_end + 2);
+        if (body_end == std::string::npos) break;
+        const std::string body = text.substr(name_end + 2, body_end - name_end - 2);
+        json args = json::object();
+        size_t p = 0;
+        while ((p = body.find("<param name=\"", p)) != std::string::npos) {
+            const size_t key_start = p + std::strlen("<param name=\"");
+            const size_t key_end = body.find("\">", key_start);
+            if (key_end == std::string::npos) break;
+            const size_t val_end = body.find("</param>", key_end + 2);
+            if (val_end == std::string::npos) break;
+            const std::string key = body.substr(key_start, key_end - key_start);
+            const std::string val = xml_unescape(body.substr(key_end + 2, val_end - key_end - 2));
+            try { args[key] = json::parse(val); } catch (...) { args[key] = val; }
+            p = val_end + std::strlen("</param>");
+        }
+        calls.push_back({{"id", "call_" + std::to_string(calls.size() + 1)}, {"type", "function"},
+            {"function", {{"name", name}, {"arguments", args.dump()}}}});
+        cursor = body_end + std::strlen("</function>");
+    }
+    return calls;
+}
+
+int main(int argc, char ** argv) {
+    std::string model_path;
+    std::string host = "127.0.0.1";
+    int port = 8080, n_ctx = 2048, n_batch = 512, n_threads = 6, n_gpu_layers = 0;
+    int slot_bank = 0, moe_window = 0, lookahead_depth = 16, max_tokens_default = 256;
+    float temperature_default = 0.8f, top_p_default = 0.95f;
+    bool predictor = false, use_mmap = true;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "-m" || a == "--model") model_path = value();
+        else if (a == "--host") host = value();
+        else if (a == "--port") port = std::stoi(value());
+        else if (a == "-c" || a == "--ctx-size") n_ctx = std::stoi(value());
+        else if (a == "-b" || a == "--batch-size") n_batch = std::stoi(value());
+        else if (a == "-t" || a == "--threads") n_threads = std::stoi(value());
+        else if (a == "-ngl" || a == "--gpu-layers") n_gpu_layers = std::stoi(value());
+        else if (a == "--moe-slot-bank") slot_bank = std::stoi(value());
+        else if (a == "--moe-decode-window") moe_window = std::stoi(value());
+        else if (a == "--moe-lookahead-depth") lookahead_depth = std::stoi(value());
+        else if (a == "--moe-predictor") predictor = true;
+        else if (a == "--temperature") temperature_default = std::stof(value());
+        else if (a == "--top-p") top_p_default = std::stof(value());
+        else if (a == "--max-tokens") max_tokens_default = std::stoi(value());
+        else if (a == "--no-mmap") use_mmap = false;
+        else if (a == "-h" || a == "--help") {
+            std::printf("Usage: llama-server-lco -m model.gguf [--host 127.0.0.1] [--port 8080] [-c 2048] [-b 512] [-t 6] [-ngl 0] [--no-mmap] [--temperature 0.8] [--top-p 0.95] [--max-tokens 256] [--moe-slot-bank N] [--moe-decode-window N] [--moe-predictor --moe-lookahead-depth 16]\n");
+            return 0;
+        } else { std::fprintf(stderr, "Unknown option: %s\n", a.c_str()); return 2; }
+    }
+    if (model_path.empty()) { std::fprintf(stderr, "A model is required (-m model.gguf).\n"); return 2; }
+    if (n_ctx <= 0 || n_batch <= 0 || n_threads <= 0 || slot_bank < 0 || moe_window < 0 || lookahead_depth < 0 || lookahead_depth > 16 || max_tokens_default <= 0) {
+        std::fprintf(stderr, "Invalid context, batch, thread, LES bank/window, or lookahead setting.\n"); return 2;
+    }
+
+    auto set_runtime_env = [](const char * name, const std::string & value) {
+#ifdef _WIN32
+        _putenv_s(name, value.c_str());
+#else
+        setenv(name, value.c_str(), 1);
+#endif
+    };
+    if (moe_window > 0) set_runtime_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(moe_window));
+    if (predictor || lookahead_depth > 0) {
+        set_runtime_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1");
+        set_runtime_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", std::to_string(lookahead_depth));
+    }
+
+    ggml_backend_load_all();
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = n_gpu_layers;
+    mp.moe_slot_bank = slot_bank;
+    mp.moe_expert_predictor = predictor;
+    mp.use_mmap = use_mmap;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(llama_model_load_from_file(model_path.c_str(), mp), llama_model_free);
+    if (!model) { std::fprintf(stderr, "Failed to load model.\n"); return 1; }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = n_ctx;
+    cp.n_batch = n_batch;
+    cp.n_threads = n_threads;
+    cp.n_threads_batch = n_threads;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cp), llama_free);
+    if (!ctx) { std::fprintf(stderr, "Failed to create context.\n"); return 1; }
+    if (lookahead_depth > 0) llama_set_moe_lookahead_prefetch_depth(ctx.get(), lookahead_depth);
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+    auto templates = common_chat_templates_init(model.get(), "");
+
+    httplib::Server server;
+    server.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    server.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
+        res.set_content(json{{"object", "list"}, {"data", json::array({json{{"id", model_path}, {"object", "model"}, {"owned_by", "local"}}})}}.dump(), "application/json");
+    });
+    server.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
+        try {
+            const json body = json::parse(req.body);
+            if (!body.contains("messages") || !body["messages"].is_array()) { reply_error(res, 400, "messages must be an array"); return; }
+            std::vector<common_chat_msg> messages = common_chat_msgs_parse_oaicompat(body["messages"]);
+            common_chat_templates_inputs in;
+            in.messages = std::move(messages);
+            in.use_jinja = true;
+            if (body.contains("tools") && body["tools"].is_array()) {
+                for (const auto & tool : body["tools"]) {
+                    if (!tool.contains("function")) continue;
+                    const auto & f = tool["function"];
+                    common_chat_tool t;
+                    t.name = f.value("name", std::string());
+                    t.description = f.value("description", std::string());
+                    t.parameters = f.value("parameters", json::object()).dump();
+                    in.tools.push_back(std::move(t));
+                }
+                if (body.contains("tool_choice") && body["tool_choice"].is_string()) {
+                    in.tool_choice = common_chat_tool_choice_parse_oaicompat(body["tool_choice"].get<std::string>());
+                }
+            }
+            auto chat = common_chat_templates_apply(templates.get(), in);
+            if (chat.prompt.empty()) { reply_error(res, 400, "Could not render model chat template"); return; }
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            const int n_prompt = -llama_tokenize(vocab, chat.prompt.c_str(), chat.prompt.size(), nullptr, 0, true, true);
+            if (n_prompt <= 0 || n_prompt >= n_ctx) { reply_error(res, 400, "Prompt exceeds context or tokenization failed"); return; }
+            std::vector<llama_token> tokens((size_t)n_prompt);
+            if (llama_tokenize(vocab, chat.prompt.c_str(), chat.prompt.size(), tokens.data(), tokens.size(), true, true) < 0) { reply_error(res, 400, "Tokenization failed"); return; }
+            auto batch = llama_batch_get_one(tokens.data(), (int)tokens.size());
+            if (llama_decode(ctx.get(), batch) != 0) { reply_error(res, 500, "Prompt evaluation failed"); return; }
+            auto * sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            if (!chat.grammar.empty()) {
+                llama_sampler_chain_add(sampler, llama_sampler_init_grammar(vocab, chat.grammar.c_str(), "root"));
+            }
+            const float temp = body.value("temperature", temperature_default);
+            if (temp <= 0.0f) llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+            else {
+                llama_sampler_chain_add(sampler, llama_sampler_init_top_p(body.value("top_p", top_p_default), 1));
+                llama_sampler_chain_add(sampler, llama_sampler_init_temp(temp));
+                llama_sampler_chain_add(sampler, llama_sampler_init_dist(body.value("seed", LLAMA_DEFAULT_SEED)));
+            }
+            const int limit = std::clamp(body.value("max_tokens", max_tokens_default), 1, std::max(1, n_ctx - n_prompt));
+            std::string output;
+            int generated = 0;
+            const char * finish_reason = "length";
+            for (int i = 0; i < limit; ++i) {
+                llama_token tok = llama_sampler_sample(sampler, ctx.get(), -1);
+                if (llama_vocab_is_eog(vocab, tok)) { finish_reason = "stop"; break; }
+                ++generated;
+                output += token_piece(vocab, tok);
+                batch = llama_batch_get_one(&tok, 1);
+                if (llama_decode(ctx.get(), batch) != 0) break;
+            }
+            llama_sampler_free(sampler);
+            common_chat_parser_params pp(chat);
+            pp.parser.load(chat.parser);
+            auto parsed = common_chat_parse(output, false, pp);
+            json message = parsed.to_json_oaicompat();
+            if (!message.contains("role")) message["role"] = "assistant";
+            const json native_tool_calls = minicpm_tool_calls(output);
+            if (!native_tool_calls.empty()) {
+                message["content"] = nullptr;
+                message["tool_calls"] = native_tool_calls;
+                finish_reason = "tool_calls";
+            }
+            const std::string id = "chatcmpl-local";
+            const auto created = std::time(nullptr);
+            if (body.value("stream", false)) {
+                json delta = message;
+                delta.erase("role");
+                json event = {{"id", id}, {"object", "chat.completion.chunk"}, {"created", created},
+                    {"model", body.value("model", model_path)}, {"choices", json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", nullptr}}})}};
+                std::string sse = "data: " + event.dump() + "\n\n";
+                event["choices"][0]["delta"] = json::object();
+                event["choices"][0]["finish_reason"] = finish_reason;
+                sse += "data: " + event.dump() + "\n\n";
+                sse += "data: [DONE]\n\n";
+                res.set_header("Cache-Control", "no-cache");
+                res.set_content(sse, "text/event-stream");
+                return;
+            }
+            res.set_content(json{{"id", id}, {"object", "chat.completion"}, {"created", created},
+                {"model", body.value("model", model_path)}, {"choices", json::array({json{{"index", 0}, {"message", message}, {"finish_reason", finish_reason}}})},
+                {"usage", {{"prompt_tokens", n_prompt}, {"completion_tokens", generated}, {"total_tokens", n_prompt + generated}}}}.dump(), "application/json");
+        } catch (const std::exception & e) { reply_error(res, 400, e.what()); }
+    });
+    std::printf("OpenAI-compatible server listening at http://%s:%d/v1\n", host.c_str(), port);
+    return server.listen(host, port) ? 0 : 1;
+}

@@ -1,5 +1,22 @@
 # Windows MiniCPM5 LCO runtime progress
 
+## Product direction and OpenAI API checkpoint (2026-12-04)
+
+- User confirmed the UI should extend/reuse Comni's existing UI/workflow; do not build a separate WinForms launcher. Preserve Comni's MiniCPM-o path while adding general GGUF model selection/settings and LCO/LES controls for compatible models.
+- The packaged Windows installer source is not present. The official `OpenBMB/MiniCPM-o-Demo` `Comni` branch is cloned at workspace `source/MiniCPM-o-Demo-Comni/` (commit `9af4308`); it provides editable static/React demo frontends and Python gateway code, not the installer shell. Plan: adapt/reuse this Comni frontend and connect it to the native server. Do not create a separate launcher or use its Python model worker.
+- A separate native `llama-server-lco` target builds against the Omni fork's existing common chat/JSON/inference APIs. The exact model passed `/health`, `/v1/models`, and a short CPU LES `/v1/chat/completions` request.
+- Exact-model OpenAI tool-call test with `tool_choice=required` returned `add` arguments `{"a":2,"b":3}` as `tool_calls`, `finish_reason=tool_calls`; `stream:true` also returned SSE chunks and `[DONE]`. This verifies API formatting, not a full Continue extension session or server-side tool execution.
+- The server is not packaged. SSE currently sends the completed message rather than incremental tokens. Latest context/batch/mmap/LES/predictor flags build, and exact-model CPU LES was verified with bank=256, window=64, predictor depth=16: all 27 decode layers bound, logs showed nonzero prefetch reads/publishes and predictor use. This was a brief context-512 check, not an 8K benchmark. Build remains CPU-only.
+- Cloned the official `OpenBMB/MiniCPM-o-Demo` `Comni` branch (commit `9af4308`) under the workspace `source/` folder. It contains editable static and React mobile Comni demo frontends and a Python gateway/worker; it is not the packaged Windows desktop installer source. Reuse/adapt the frontend and connect it to the native C++ server. Do not build a separate launcher or rely on the Python inference worker.
+
+## Server/UI integration findings (2026-12-04)
+
+- Product target clarified: compact native Windows model/settings UI, broad settings supported by the selected model, Omni/LES controls for compatible models, and an OpenAI-compatible API for Continue.
+- Existing `llama-omni-server` is MiniCPM-o session-specific and does not expose `/v1/chat/completions`.
+- Current upstream generic server sources were tested against the Omni checkout. UI asset embedding works when MinGW runtime DLLs are on `PATH`; server compilation then fails because upstream uses `common_json` while this Omni checkout's chat/common APIs use nlohmann ordered JSON. This is a broad API mismatch, not a missing single file.
+- The current API implementation is the focused `llama-server-lco` target. The full current-upstream server transplant remains an abandoned API-mismatch experiment and is not part of the package.
+- Comni's UI has not yet been adapted. The newer OpenAI API checkpoint at the top of this file records successful `/v1` and real-model tool-call verification.
+
 Updated: 2026-12-04. This is work in progress, not a verified release.
 
 ## Objective and constraints

@@ -1,0 +1,11 @@
+diff --git a/tools/server/CMakeLists.txt b/tools/server/CMakeLists.txt
+--- a/tools/server/CMakeLists.txt
++++ b/tools/server/CMakeLists.txt
+@@ -62,0 +63,7 @@
++
++# Focused OpenAI-compatible server using this fork's common chat/JSON APIs.
++add_executable(llama-server-lco server-lco.cpp)
++target_link_libraries(llama-server-lco PRIVATE llama-common llama cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
++target_include_directories(llama-server-lco PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/vendor/cpp-httplib ${CMAKE_SOURCE_DIR}/vendor)
++target_compile_features(llama-server-lco PRIVATE cxx_std_17)
++install(TARGETS llama-server-lco RUNTIME)

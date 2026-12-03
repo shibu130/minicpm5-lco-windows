@@ -22,6 +22,16 @@ static void reply_error(httplib::Response & res, int status, const std::string &
     res.set_content(json{{"error", {{"message", message}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
 }
 
+static bool is_local_ui_origin(const std::string & origin) {
+    const auto host_origin = [&](const std::string & host) {
+        return origin == "http://" + host || origin.rfind("http://" + host + ":", 0) == 0 ||
+               origin == "https://" + host || origin.rfind("https://" + host + ":", 0) == 0;
+    };
+    return host_origin("localhost") || host_origin("127.0.0.1") ||
+           origin == "http://[::1]" || origin.rfind("http://[::1]:", 0) == 0 ||
+           origin == "https://[::1]" || origin.rfind("https://[::1]:", 0) == 0;
+}
+
 static std::string token_piece(const llama_vocab * vocab, llama_token token) {
     char buf[1024];
     int n = llama_token_to_piece(vocab, token, buf, sizeof(buf), 0, true);
@@ -152,6 +162,17 @@ int main(int argc, char ** argv) {
 
     httplib::Server server;
     std::mutex inference_mutex;
+    server.set_post_routing_handler([](const httplib::Request & req, httplib::Response & res) {
+        const std::string origin = req.get_header_value("Origin");
+        if (!is_local_ui_origin(origin)) return;
+        res.set_header("Access-Control-Allow-Origin", origin);
+        res.set_header("Vary", "Origin");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    });
+    server.Options(".*", [](const httplib::Request &, httplib::Response & res) {
+        res.status = 204;
+    });
     server.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     server.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         res.set_content(json{{"object", "list"}, {"data", json::array({json{{"id", model_path}, {"object", "model"}, {"owned_by", "local"}}})}}.dump(), "application/json");

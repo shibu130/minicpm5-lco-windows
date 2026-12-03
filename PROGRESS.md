@@ -127,3 +127,9 @@ The upstream Omni checkout includes an embedded Web UI served by `llama-server`;
 - Added cpp-httplib chunked-response streaming that emits each available token delta during generation for requests without tools. Shared-context inference is serialized, and the lock is retained for the stream response lifetime. Stop-sequence prefixes are buffered across token boundaries so stop text is not emitted.
 - Rebuilt natively with MinGW and tested against the exact model at bank 256/window 64/predictor depth 16. A 12-token streaming response yielded 12 content chunks and `[DONE]`; first content was observed 1.51 seconds after request start and completion at 4.67 seconds including prefill. A stop request ended with `finish_reason="stop"` and omitted the stop phrase.
 - Tool-bearing streaming requests still use the buffered response path so native MiniCPM tool output is parsed into OpenAI `tool_calls`; no direct Continue test has run. This does not complete streaming tool-call support.
+## Comni React UI text-GGUF checkpoint (2026-12-04)
+
+- Added a small text-GGUF chat route inside the existing Comni mobile React UI; it does not change the existing MiniCPM-o screens. The view lists the server's loaded model, streams OpenAI text deltas, and exposes sampling controls.
+- The Comni TypeScript/Vite build and static publish succeeded. CORS preflight and model-list GET succeeded for Comni loopback origins; a public web origin was not allowed.
+- `source/comni-lco-ui.patch` targets Comni base commit `9af4308a93ca889ddf5c7c7bde1bcfbb6ff9b147`; `source/COMNI-UI.md` documents application/build/run. Full gateway/UI interaction was not run because the gateway was offline.
+- One loaded model only; import/switching, context/GPU/LES controls in the UI, tool-use UI, full Continue integration, hybrid GPU/CPU LES, and portable package remain unimplemented.

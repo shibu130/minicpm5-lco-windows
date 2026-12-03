@@ -122,3 +122,8 @@ The upstream Omni checkout includes an embedded Web UI served by `llama-server`;
 - Added `stop` support for one string or an array of strings, excludes the matched sequence from content, reports `finish_reason="stop"`, and rejects invalid JSON types with HTTP 400.
 - Rebuilt with native MinGW. Exact-model deterministic test verified both string and array forms (`We need` matched after two generated tokens); response content ended before the stop string. Numeric `stop` produced HTTP 400.
 - A newline stop probe did not match the raw generated output; the explicit stop phrase tests do demonstrate the feature. SSE is still buffered until generation completes.
+## Incremental SSE for plain-text requests (2026-12-04)
+
+- Added cpp-httplib chunked-response streaming that emits each available token delta during generation for requests without tools. Shared-context inference is serialized, and the lock is retained for the stream response lifetime. Stop-sequence prefixes are buffered across token boundaries so stop text is not emitted.
+- Rebuilt natively with MinGW and tested against the exact model at bank 256/window 64/predictor depth 16. A 12-token streaming response yielded 12 content chunks and `[DONE]`; first content was observed 1.51 seconds after request start and completion at 4.67 seconds including prefill. A stop request ended with `finish_reason="stop"` and omitted the stop phrase.
+- Tool-bearing streaming requests still use the buffered response path so native MiniCPM tool output is parsed into OpenAI `tool_calls`; no direct Continue test has run. This does not complete streaming tool-call support.

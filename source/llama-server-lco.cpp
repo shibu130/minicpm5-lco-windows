@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -150,6 +151,7 @@ int main(int argc, char ** argv) {
     auto templates = common_chat_templates_init(model.get(), "");
 
     httplib::Server server;
+    std::mutex inference_mutex;
     server.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
     server.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         res.set_content(json{{"object", "list"}, {"data", json::array({json{{"id", model_path}, {"object", "model"}, {"owned_by", "local"}}})}}.dump(), "application/json");
@@ -178,6 +180,7 @@ int main(int argc, char ** argv) {
             }
             auto chat = common_chat_templates_apply(templates.get(), in);
             if (chat.prompt.empty()) { reply_error(res, 400, "Could not render model chat template"); return; }
+            auto inference_guard = std::make_shared<std::unique_lock<std::mutex>>(inference_mutex);
             llama_memory_clear(llama_get_memory(ctx.get()), true);
             const int n_prompt = -llama_tokenize(vocab, chat.prompt.c_str(), chat.prompt.size(), nullptr, 0, true, true);
             if (n_prompt <= 0 || n_prompt >= n_ctx) { reply_error(res, 400, "Prompt exceeds context or tokenization failed"); return; }
@@ -236,6 +239,102 @@ int main(int argc, char ** argv) {
                 }
                 stop_sequences.erase(std::remove_if(stop_sequences.begin(), stop_sequences.end(),
                     [](const std::string & s) { return s.empty(); }), stop_sequences.end());
+            }
+            const bool has_tools = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
+            if (body.value("stream", false) && !has_tools) {
+                struct stream_state {
+                    llama_context * ctx = nullptr;
+                    const llama_vocab * vocab = nullptr;
+                    llama_sampler * sampler = nullptr;
+                    std::shared_ptr<std::unique_lock<std::mutex>> inference_guard;
+                    std::vector<std::string> stop_sequences;
+                    std::string pending;
+                    std::string id;
+                    std::string model_name;
+                    std::time_t created = 0;
+                    int limit = 0;
+                    int generated = 0;
+                    bool started = false;
+                    ~stream_state() { if (sampler) llama_sampler_free(sampler); }
+                };
+                auto state = std::make_shared<stream_state>();
+                state->ctx = ctx.get();
+                state->vocab = vocab;
+                state->sampler = sampler;
+                state->inference_guard = inference_guard;
+                state->stop_sequences = std::move(stop_sequences);
+                state->id = "chatcmpl-local";
+                state->model_name = body.value("model", model_path);
+                state->created = std::time(nullptr);
+                state->limit = limit;
+                auto event = [state](json delta, json finish_reason) {
+                    return std::string("data: ") + json{{"id", state->id}, {"object", "chat.completion.chunk"},
+                        {"created", state->created}, {"model", state->model_name},
+                        {"choices", json::array({json{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", std::move(finish_reason)}}})}}.dump() + "\n\n";
+                };
+                res.set_header("Cache-Control", "no-cache");
+                res.set_header("X-Accel-Buffering", "no");
+                res.set_chunked_content_provider("text/event-stream",
+                    [state, event](size_t, httplib::DataSink & sink) mutable {
+                        auto write = [&](const std::string & data) { return sink.write(data.data(), data.size()); };
+                        if (!state->started) {
+                            state->started = true;
+                            return write(event(json{{"role", "assistant"}}, nullptr));
+                        }
+                        auto finish = [&](const char * reason) {
+                            if (!state->pending.empty()) {
+                                if (!write(event(json{{"content", state->pending}}, nullptr))) return false;
+                                state->pending.clear();
+                            }
+                            if (!write(event(json::object(), reason))) return false;
+                            if (!write("data: [DONE]\n\n")) return false;
+                            sink.done();
+                            return true;
+                        };
+                        for (;;) {
+                            if (state->generated >= state->limit) return finish("length");
+                            llama_token tok = llama_sampler_sample(state->sampler, state->ctx, -1);
+                            if (llama_vocab_is_eog(state->vocab, tok)) return finish("stop");
+                            ++state->generated;
+                            state->pending += token_piece(state->vocab, tok);
+                            size_t stop_at = std::string::npos;
+                            for (const auto & sequence : state->stop_sequences) {
+                                const size_t pos = state->pending.find(sequence);
+                                if (pos != std::string::npos && (stop_at == std::string::npos || pos < stop_at)) {
+                                    stop_at = pos;
+                                }
+                            }
+                            if (stop_at != std::string::npos) {
+                                const std::string visible = state->pending.substr(0, stop_at);
+                                state->pending.clear();
+                                if (!visible.empty() && !write(event(json{{"content", visible}}, nullptr))) return false;
+                                return finish("stop");
+                            }
+                            size_t hold = 0;
+                            for (const auto & sequence : state->stop_sequences) {
+                                const size_t max_prefix = std::min(sequence.size() - 1, state->pending.size());
+                                for (size_t n = max_prefix; n > hold; --n) {
+                                    if (state->pending.compare(state->pending.size() - n, n, sequence, 0, n) == 0) {
+                                        hold = n;
+                                        break;
+                                    }
+                                }
+                            }
+                            const size_t emit_count = state->pending.size() - hold;
+                            if (emit_count > 0) {
+                                const std::string visible = state->pending.substr(0, emit_count);
+                                state->pending.erase(0, emit_count);
+                                if (!write(event(json{{"content", visible}}, nullptr))) return false;
+                                auto batch = llama_batch_get_one(&tok, 1);
+                                if (llama_decode(state->ctx, batch) != 0) return finish("length");
+                                return true;
+                            }
+                            auto batch = llama_batch_get_one(&tok, 1);
+                            if (llama_decode(state->ctx, batch) != 0) return finish("length");
+                        }
+                    },
+                    [state](bool) { state->inference_guard.reset(); });
+                return;
             }
             std::string output;
             int generated = 0;

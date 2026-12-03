@@ -19,3 +19,9 @@ Wait for `>` and type a message. The no-usable-GPU warning is expected: this bin
 - These are not GPU results. CUDA/Vulkan acceleration, a GUI, an OpenAI-compatible server, and tool-call dispatch are not included or verified. The model can generate tool-call text, but this package does not expose or execute tools.
 
 The model is distributed separately by OpenBMB and is not included here. See `windows-les.patch`, `measurements/`, and the bundled README for build and test details. Upstream source base: `tc-mb/llama.cpp-omni` commit `7bee43349f06c1ba979b1e36fb2a3e914ae24ab0`.
+
+## Project direction and current status
+
+The intended end state is a native Windows local-model desktop app with model import/selection, interactive chat, inference settings, an OpenAI-compatible local API, and tool execution for agent clients. Other llama.cpp-supported GGUF models should remain usable. LCO/LES memory-saver and predictor controls are model-specific and should appear only when the model declares a compatible expert layout. MiniCPM5-15B-A2.5B Q3_gud-LCO is the first required acceptance model.
+
+This repository currently contains only the experimental CPU CLI package described above. It does not yet provide the desktop UI, API/tool dispatch, or CUDA/CPU hybrid LES. `PROGRESS.md` tracks implementation and test evidence. `windows-lookahead-cli.patch` contains an unverified follow-up CLI integration for explicit LES lookahead depth; it is source work, not part of the downloadable ZIP.

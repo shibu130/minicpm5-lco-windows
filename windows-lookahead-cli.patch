@@ -1,0 +1,51 @@
+﻿diff --git a/common/arg.cpp b/common/arg.cpp
+index f7351d8..4d05ca9 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2284,6 +2284,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_predictor = true;
+         }
+     ).set_env("LLAMA_ARG_MOE_PREDICTOR"));
++    add_opt(common_arg(
++        {"--moe-lookahead-depth"}, "N",
++        "enable expert lookahead prefetch with depth N (0 disables it; needs --moe-slot-bank)",
++        [](common_params & params, int value) {
++            if (value < 0 || value > 16) {
++                throw std::invalid_argument("moe-lookahead-depth must be between 0 and 16");
++            }
++            params.moe_lookahead_prefetch_depth = value;
++        }
++    ));
+     add_opt(common_arg(
+         {"--moe-k-prefill"}, "N",
+         "MoE top-k during prompt eval (default: model metadata). experts must still match training K",
+diff --git a/common/common.h b/common/common.h
+index 0797122..20b428d 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -501,6 +501,8 @@ struct common_params {
+     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+ 
+     int32_t moe_slot_bank = 0;
++    // Optional MoE lookahead expert prefetch depth (0 disables it).
++    int32_t moe_lookahead_prefetch_depth = 0;
+     bool    moe_predictor = false;
+     // 0 = hparams. Prefill/decode can differ; experts stays at training K.
+     int32_t moe_k_prefill = 0;
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+index dffcadd..2e65efc 100644
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -156,6 +156,12 @@ int llama_completion(int argc, char ** argv) {
+         return 1;
+     }
+ 
++    // Configure LES lookahead after context creation. The API rebuilds the decode graph,
++    // and lets the CLI use the same explicit setting as the native app bridge.
++    if (params.moe_lookahead_prefetch_depth > 0) {
++        llama_set_moe_lookahead_prefetch_depth(ctx, params.moe_lookahead_prefetch_depth);
++    }
++
+     llama_memory_t mem = llama_get_memory(ctx);
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+ 

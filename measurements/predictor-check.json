@@ -1,0 +1,24 @@
+﻿{
+  "test": "MiniCPM5 LCO predictor path smoke check",
+  "date": "2026-12-03",
+  "model": "openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF",
+  "model_file_bytes": 6819610624,
+  "model_sha256": "eaf2ebe86871055a18785b2dc2ab57879db6da36bf6d01bf0a5742aef5870e17",
+  "backend": "native Windows MinGW CPU",
+  "context": 512,
+  "slot_bank": 256,
+  "decode_cache_window": 64,
+  "lookahead_depth": 16,
+  "temperature": 0,
+  "seed": 1,
+  "generated_token_limit": 10,
+  "predictor_on_exit_code": 0,
+  "predictor_off_exit_code": 0,
+  "outputs_byte_identical": true,
+  "predictor_on_log_evidence": [
+    "decode cache: 64 cache + 16 prefetch slots/layer across all 27 routed layers",
+    "lookahead armed=123",
+    "prefetch reads and publishes were nonzero"
+  ],
+  "interpretation": "Confirms short-run predictor/cache integration and output invariance. The short cap was for path validation, not response quality. Timings are omitted because this A/B is too short and cache-order-sensitive for a performance claim."
+}
